@@ -23,10 +23,21 @@ namespace AutoPot
         private AutoPotSettings _s = null!;
         private readonly Dictionary<VitalKind, DateTime> _lastUsed = new();
 
-        // ── Auto-disconnect hysteresis: false = disarmed (already fired, waiting for recovery). ──
-        private readonly Dictionary<VitalKind, bool> _discArmed = new();
+        // ── Auto-disconnect state (per-vital retry + hysteresis against reconnect loops). ──
+        private sealed class DiscState
+        {
+            public bool Armed = true;
+            public int Attempts;
+            public long LastAttemptMs;
+            public string AreaHash = "";
+            public bool LoggedBlocked;
+        }
+
+        private readonly Dictionary<VitalKind, DiscState> _discState = new();
 
         private const int AutoDisconnectRearmBuffer = 15;
+        private const int MaxDisconnectRetries = 5;
+        private const int DisconnectRetryIntervalMs = 200;
         private const int SkillSlot = 3;
 
         // Key-capture state (only one capture active at a time).
@@ -47,7 +58,7 @@ namespace AutoPot
         public override string Name        => "AutoPot";
         public override string Author      => "kanguru86";
         public override string Description => "Automatically uses flasks when life / ES / mana / ward drops below a threshold.";
-        public override string Version     => "1.3.0";
+        public override string Version     => "1.3.1";
 
         // ── Lifecycle ──────────────────────────────────────────────────
 
@@ -60,7 +71,7 @@ namespace AutoPot
         {
             _capturing = CaptureTarget.None;
             _renamingMonsterRule.Clear();
-            _discArmed.Clear();
+            _discState.Clear();
         }
 
         public override void SaveSettings() => JsonHelper.SaveToFile(_s, SettingsFile);
@@ -70,11 +81,17 @@ namespace AutoPot
         public override void DrawUI()
         {
             if (_s == null) return;
-            if (Core.States.GameCurrentState != GameStateTypes.InGameState) return;
-            if (Core.States.AreaLoading.IsLoading) return;
+            if (Core.States.GameCurrentState != GameStateTypes.InGameState || Core.States.AreaLoading.IsLoading)
+            {
+                FinishPendingDisconnects(null);
+                return;
+            }
 
             var area = Core.States.InGameStateObject?.CurrentAreaInstance;
             if (area == null) return;
+
+            string areaHash = area.AreaHash ?? "";
+            FinishPendingDisconnects(areaHash);
 
             var player = area.Player;
             if (player == null || !player.IsValid) return;
@@ -88,15 +105,31 @@ namespace AutoPot
             migrated |= MigrateToTotalBase(_s.Ward, life.Ward);
             if (migrated) SaveSettings();
 
-            // Auto-disconnect does not send keystrokes, so run it regardless of window focus or open UI panels
-            // (skip firing in towns/hideouts so gear swaps at 0 ES don't disconnect, while still updating re-arm).
-            var areaDetails = Core.States.InGameStateObject?.CurrentWorldInstance?.AreaDetails;
-            bool canAutoDisconnect = areaDetails != null && !areaDetails.IsTown && !areaDetails.IsHideout;
+            // Read Buffs once per frame (used for Grace Period detection and flask-active checks).
+            _flaskActive = null;
+            bool inGracePeriod = false;
+            if (player.TryGetComponent<Buffs>(out var buffs) && buffs != null)
+            {
+                _flaskActive = buffs.FlaskActive;
+                inGracePeriod = HasGracePeriod(buffs);
+            }
 
-            if (ProcessAutoDisconnect(VitalKind.Life,         _s.Life,         life.Health,       canAutoDisconnect) ||
-                ProcessAutoDisconnect(VitalKind.Mana,         _s.Mana,         life.Mana,         canAutoDisconnect) ||
-                ProcessAutoDisconnect(VitalKind.EnergyShield, _s.EnergyShield, life.EnergyShield, canAutoDisconnect) ||
-                ProcessAutoDisconnect(VitalKind.Ward,         _s.Ward,         life.Ward,         canAutoDisconnect))
+            // Auto-disconnect does not send keystrokes, so run it regardless of window focus or open UI panels
+            // (skip firing during grace period or in towns/hideouts, while still updating re-arm).
+            var areaDetails = Core.States.InGameStateObject?.CurrentWorldInstance?.AreaDetails;
+            string areaName = areaDetails?.Name ?? "";
+            string? blockReason = inGracePeriod
+                ? "grace period"
+                : areaDetails == null
+                    ? "area details unavailable"
+                    : (areaDetails.IsTown || areaDetails.IsHideout)
+                        ? $"safe zone ({areaName})"
+                        : null;
+
+            if (ProcessAutoDisconnect(VitalKind.Life,         _s.Life,         life.Health,       blockReason, areaHash, areaName) ||
+                ProcessAutoDisconnect(VitalKind.Mana,         _s.Mana,         life.Mana,         blockReason, areaHash, areaName) ||
+                ProcessAutoDisconnect(VitalKind.EnergyShield, _s.EnergyShield, life.EnergyShield, blockReason, areaHash, areaName) ||
+                ProcessAutoDisconnect(VitalKind.Ward,         _s.Ward,         life.Ward,         blockReason, areaHash, areaName))
             {
                 return;
             }
@@ -122,17 +155,15 @@ namespace AutoPot
             // foreground (lets you tweak Range while looking at the settings panel).
             DrawMonsterRangeCircles(player);
 
+            // Pause automatic flask / skill / proximity actions while invulnerable in Grace Period
+            // so AutoPot never breaks invulnerability on zone-in or after a disconnect.
+            if (inGracePeriod) return;
+
             // Flask / skill pressing requires the GAME itself to be foreground (keys are sent to game).
             if (!Core.Process.Foreground) return;
             if (Core.States.InGameStateObject!.GameUi.IsAnyLargePanelOpen) return;
 
-            // Cache per-frame player components.
-            _flaskActive = null;
-            if (player.TryGetComponent<Buffs>(out var buffs) && buffs != null)
-            {
-                _flaskActive = buffs.FlaskActive;
-            }
-
+            // Cache remaining per-frame player components.
             _actor = null;
             if (player.TryGetComponent<Actor>(out var actor) && actor != null)
             {
@@ -258,7 +289,63 @@ namespace AutoPot
                     dl.AddLine(pts[i], pts[(i + 1) % N], color, thickness);
         }
 
-        private bool ProcessAutoDisconnect(VitalKind kind, VitalRule rule, VitalInfo vital, bool canDisconnect)
+        private DiscState GetDiscState(VitalKind kind)
+        {
+            if (!_discState.TryGetValue(kind, out var st))
+            {
+                st = new DiscState();
+                _discState[kind] = st;
+            }
+            return st;
+        }
+
+        private void FinishPendingDisconnects(string? currentAreaHash)
+        {
+            long now = Environment.TickCount64;
+            foreach (var (kind, st) in _discState)
+            {
+                if (st.Attempts <= 0) continue;
+                if (currentAreaHash != null && string.Equals(st.AreaHash, currentAreaHash, StringComparison.Ordinal))
+                    continue;
+
+                // Left game/area shortly after a disconnect attempt -> disarm until vital recovers (prevents reconnect loop).
+                if (now - st.LastAttemptMs < 5000)
+                {
+                    st.Armed = false;
+                    Log.Info($"Auto-disconnect [{kind}]: left game/area after {st.Attempts} attempt(s); disarmed until recovery.", Name);
+                }
+
+                st.Attempts = 0;
+                st.AreaHash = "";
+                st.LoggedBlocked = false;
+            }
+        }
+
+        private static bool HasGracePeriod(Buffs? buffs)
+        {
+            if (buffs == null) return false;
+            if (buffs.StatusEffects.TryGetValue("grace_period", out var eff) && eff.TimeLeft > 0f)
+                return true;
+
+            foreach (var (name, info) in buffs.StatusEffects)
+            {
+                if (info.TimeLeft > 0f &&
+                    string.Equals(name, "grace_period", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool ProcessAutoDisconnect(
+            VitalKind kind,
+            VitalRule rule,
+            VitalInfo vital,
+            string? blockReason,
+            string areaHash,
+            string areaName)
         {
             if (!rule.Enabled || !rule.AutoDisconnect || vital.Total <= 0) return false;
 
@@ -269,7 +356,8 @@ namespace AutoPot
             int maxT = MaxThreshold(vital);
             int discPct = Math.Min(rule.AutoDisconnectPercent, maxT);
 
-            bool armed = !_discArmed.TryGetValue(kind, out var a) || a; // default: armed
+            var st = GetDiscState(kind);
+            long now = Environment.TickCount64;
 
             // For Life, require Current > 0 (don't disconnect after death);
             // for ES / Ward / Mana, dropping straight to 0 while still alive MUST still trigger.
@@ -279,17 +367,61 @@ namespace AutoPot
 
             if (inDanger)
             {
-                if (armed && canDisconnect)
+                if (!st.Armed || blockReason != null)
                 {
-                    MiscHelper.KillTCPConnectionForProcess(Core.Process.Pid);
-                    _discArmed[kind] = false; // disarm: won't fire again until it recovers
-                    return true;
+                    if (!st.LoggedBlocked)
+                    {
+                        st.LoggedBlocked = true;
+                        string reason = !st.Armed ? "disarmed (waiting for recovery)" : blockReason!;
+                        Log.Info($"Auto-disconnect [{kind}] skipped ({reason}): {vital.Current}/{vital.Total} ({pct:0.0}% <= {discPct}%).", Name);
+                    }
+                    return false;
                 }
-                // Fix reconnect loop: ensures no infinite loop occurs if Vital has not recovered in time.
+
+                // Retry KillTCPConnectionForProcess while still in the same area & in danger, instead of
+                // disarming immediately after a single call (handles multiple game sockets / transient failures).
+                if (st.Attempts > 0 && (now - st.LastAttemptMs) < DisconnectRetryIntervalMs)
+                {
+                    return false;
+                }
+
+                if (st.Attempts >= MaxDisconnectRetries)
+                {
+                    st.Armed = false;
+                    st.Attempts = 0;
+                    st.AreaHash = "";
+                    Log.Warning($"Auto-disconnect [{kind}] exhausted {MaxDisconnectRetries} retries without disconnecting ({vital.Current}/{vital.Total}, pid={Core.Process.Pid}). Ensure OriathHub is running as administrator.", Name);
+                    return false;
+                }
+
+                st.Attempts++;
+                st.LastAttemptMs = now;
+                st.AreaHash = areaHash;
+                st.LoggedBlocked = false;
+
+                Log.Info($"Auto-disconnect [{kind}] firing (attempt {st.Attempts}/{MaxDisconnectRetries}): {vital.Current}/{vital.Total} ({pct:0.0}% <= {discPct}%), area='{areaName}', pid={Core.Process.Pid}.", Name);
+                MiscHelper.KillTCPConnectionForProcess(Core.Process.Pid);
+                return true;
             }
-            else if (pct >= Math.Min(discPct + AutoDisconnectRearmBuffer, maxT))
+
+            // No longer in danger: clear stale attempt state if we recovered without disconnecting.
+            if (st.Attempts > 0 && (now - st.LastAttemptMs) >= 2000)
             {
-                _discArmed[kind] = true; // recovered enough — re-arm for next time
+                st.Attempts = 0;
+                st.AreaHash = "";
+            }
+            st.LoggedBlocked = false;
+
+            int rearmPct = Math.Min(discPct + AutoDisconnectRearmBuffer, maxT);
+            if (pct >= rearmPct)
+            {
+                if (!st.Armed)
+                {
+                    st.Armed = true;
+                    Log.Info($"Auto-disconnect [{kind}] re-armed at {vital.Current}/{vital.Total} ({pct:0.0}% >= {rearmPct}%).", Name);
+                }
+                st.Attempts = 0;
+                st.AreaHash = "";
             }
 
             return false;
@@ -875,6 +1007,13 @@ namespace AutoPot
                 if (rule.AutoDisconnect)
                 {
                     changed |= DrawThresholdSlider("##disc", ref rule.AutoDisconnectPercent, maxT, total, 300);
+                    if (_discState.TryGetValue(kind, out var discSt) && !discSt.Armed)
+                    {
+                        ImGui.SameLine();
+                        ImGui.TextColored(new Vector4(1f, 0.55f, 0.20f, 1f), "(disarmed)");
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("Already fired — waiting for this vital to recover above the re-arm buffer.");
+                    }
                 }
                 else
                 {
